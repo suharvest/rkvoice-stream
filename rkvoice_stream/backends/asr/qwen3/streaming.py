@@ -1101,7 +1101,10 @@ class Qwen3TrueStreamingASRStream:
         else:
             lang, text = parse_asr_output(raw)
             self._current_language = lang or decoded_language or self._current_language
-        return text or ""
+        # Window commits and finals already strip prompt fragments; partials
+        # did not, so on near-silent audio a partial could be the prompt word
+        # itself ("转录："), which downstream MT rendered as "Reproduced:".
+        return _strip_prompt_leaks(text or "")
 
     def _decode_final(self, all_frames: np.ndarray,
                       stop_on_punctuation: bool = True) -> str:
