@@ -30,6 +30,7 @@ from __future__ import annotations
 import ast
 import hashlib
 import logging
+import math
 import os
 import re
 import threading
@@ -79,13 +80,15 @@ WINDOW_PAUSE_MIN_FRAMES = 2
 WINDOW_COMMIT_RETRY_CHUNKS = 2
 
 # Deterministic local energy check for skipping <chunk_size pure-silence tail
-# encoding in prepare_finalize(). Checked per 20 ms frame (320 samples @ 16 kHz)
+# encoding in prepare_finalize(). Defaults are strict digital zero (0.0/0.0) so
+# quiet real speech (e.g. amplitude 0.001) is never dropped unless thresholds
+# are raised explicitly via env. Checked per 20 ms frame (320 samples @ 16 kHz)
 # as well as overall RMS and absolute peak so a brief soft syllable inside a
 # mostly silent tail cannot hide behind whole-chunk averaging.
 SILENT_TAIL_FRAME_MS = 20
 SILENT_TAIL_FRAME_SAMPLES = int(SILENT_TAIL_FRAME_MS * SAMPLE_RATE / 1000)
-DEFAULT_SILENT_TAIL_RMS = 0.003
-DEFAULT_SILENT_TAIL_PEAK = 0.015
+DEFAULT_SILENT_TAIL_RMS = 0.0
+DEFAULT_SILENT_TAIL_PEAK = 0.0
 
 # Characters ignored when matching text units across a window boundary, and
 # the sentence terminators stripped from a mid-utterance commit.
@@ -115,11 +118,56 @@ def _env_int(name: str, default: int) -> int:
         return default
 
 
+_STRICT_TRUE = frozenset({"1", "true", "yes", "on"})
+_STRICT_FALSE = frozenset({"0", "false", "no", "off"})
+
+
+def _strip_outer_quotes(raw: str) -> str:
+    v = raw.strip()
+    if len(v) >= 2 and v[0] == v[-1] and v[0] in ('"', "'"):
+        v = v[1:-1].strip()
+    return v
+
+
 def _env_bool(name: str, default: bool = False) -> bool:
     raw = os.environ.get(name)
     if raw is None:
         return default
-    return raw.lower() not in ("0", "false", "no", "off")
+    return _strip_outer_quotes(raw).lower() not in ("0", "false", "no", "off")
+
+
+def _env_bool_strict(name: str, default: bool) -> bool:
+    """Strict bool parser with matched outer quote stripping; fails closed to False."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    v = _strip_outer_quotes(raw).lower()
+    if v in _STRICT_TRUE:
+        return True
+    if v in _STRICT_FALSE:
+        return False
+    logger.warning("Invalid boolean env %s=%r; failing closed to False", name, raw)
+    return False
+
+
+def _env_nonneg_finite_float_strict(name: str, default: float) -> Optional[float]:
+    """Strict non-negative finite float parser; returns None (fail-closed) on invalid."""
+    raw = os.environ.get(name)
+    if raw is None:
+        return default
+    v = _strip_outer_quotes(raw)
+    try:
+        val = float(v)
+    except ValueError:
+        logger.warning("Invalid float env %s=%r; failing closed", name, raw)
+        return None
+    if not math.isfinite(val) or val < 0.0:
+        logger.warning(
+            "Out-of-range float env %s=%r (must be finite and >= 0); failing closed",
+            name, raw,
+        )
+        return None
+    return val
 
 
 def _analyze_tail_energy(
@@ -292,13 +340,15 @@ class Qwen3TrueStreamingASRStream:
                 "0", "false", "no", "off"
             )
         self._debug_final_input = _env_bool("QWEN3_ASR_DEBUG_FINAL_INPUT", False)
-        self._skip_silent_tail = _env_bool("QWEN3_ASR_SKIP_SILENT_TAIL", True)
-        self._silent_tail_rms = max(
-            0.0, _env_float("QWEN3_ASR_SILENT_TAIL_RMS", DEFAULT_SILENT_TAIL_RMS)
+        self._skip_silent_tail = _env_bool_strict("QWEN3_ASR_SKIP_SILENT_TAIL", True)
+        self._silent_tail_rms = _env_nonneg_finite_float_strict(
+            "QWEN3_ASR_SILENT_TAIL_RMS", DEFAULT_SILENT_TAIL_RMS
         )
-        self._silent_tail_peak = max(
-            0.0, _env_float("QWEN3_ASR_SILENT_TAIL_PEAK", DEFAULT_SILENT_TAIL_PEAK)
+        self._silent_tail_peak = _env_nonneg_finite_float_strict(
+            "QWEN3_ASR_SILENT_TAIL_PEAK", DEFAULT_SILENT_TAIL_PEAK
         )
+        if self._silent_tail_rms is None or self._silent_tail_peak is None:
+            self._skip_silent_tail = False
         self._allow_auto_resume_after_endpoint = _env_bool(
             "QWEN3_ASR_ALLOW_AUTO_RESUME_AFTER_ENDPOINT", False
         )
@@ -551,15 +601,16 @@ class Qwen3TrueStreamingASRStream:
         utterances are never skipped regardless of amplitude.
 
         Safety Condition 2: deterministic local energy check proves overall RMS,
-        every 20 ms frame's RMS, and absolute peak amplitude are all strictly
-        below the configured silence thresholds. Any speech energy (including
-        soft whispers or brief trailing syllables) forces full tail encoding.
+        every 20 ms frame's RMS, and absolute peak amplitude are all within the
+        configured silence thresholds (defaults 0.0 / 0.0 = strict digital zero
+        so quiet real speech such as 0.001 amplitude is never dropped unless
+        thresholds are explicitly raised via env).
         """
         if not self._skip_silent_tail:
             return False
-        if self._encoded_chunks <= 0 or self._total_encoder_frames <= 0:
+        if self._silent_tail_rms is None or self._silent_tail_peak is None:
             return False
-        if self._silent_tail_rms <= 0.0 or self._silent_tail_peak <= 0.0:
+        if self._encoded_chunks <= 0 or self._total_encoder_frames <= 0:
             return False
         is_finite, overall_rms, max_frame_rms, peak = _analyze_tail_energy(
             tail_audio
@@ -567,9 +618,9 @@ class Qwen3TrueStreamingASRStream:
         if not is_finite:
             return False
         is_silent = (
-            overall_rms < self._silent_tail_rms
-            and max_frame_rms < self._silent_tail_rms
-            and peak < self._silent_tail_peak
+            overall_rms <= self._silent_tail_rms
+            and max_frame_rms <= self._silent_tail_rms
+            and peak <= self._silent_tail_peak
         )
         if is_silent:
             tail_ms = len(tail_audio) * 1000.0 / SAMPLE_RATE
@@ -581,18 +632,27 @@ class Qwen3TrueStreamingASRStream:
         return is_silent
 
     def _safe_abort_decoder(self, *, allow_during_finalize: bool) -> None:
+        """Atomically check decode admission and invoke ``decoder.abort()``.
+
+        Holding ``_decode_state_lock`` across ``decoder.abort()`` eliminates the
+        unlock-to-abort race window: permanent decode entry points
+        (``finish()``, ``_do_final_decode()``, ``_commit_window_overflow()``)
+        acquire the same lock before flipping their in-progress flag and calling
+        ``run_embed()``, so ``abort_partial_decode()`` can never hit a live
+        permanent decode.
+        """
         with self._decode_state_lock:
             if self._final_decode_in_progress or self._window_commit_in_progress:
                 return
             if not allow_during_finalize and (self._finalizing or self._episode_final):
                 return
             decoder = getattr(self._engine, "decoder", None)
-        if decoder is None:
-            return
-        try:
-            decoder.abort()
-        except Exception:
-            pass
+            if decoder is None:
+                return
+            try:
+                decoder.abort()
+            except Exception:
+                pass
 
     def prepare_finalize(self) -> None:
         """Drain any sub-chunk audio into encoder frames before finalize."""
@@ -606,7 +666,8 @@ class Qwen3TrueStreamingASRStream:
             self._last_is_speech,
             self._episode_final,
         )
-        self._finalizing = True
+        with self._decode_state_lock:
+            self._finalizing = True
         self._join_final_decode_thread()
         # If a partial decode is currently in flight (different executor
         # thread), abort it so this thread can grab the NPU lock quickly.
@@ -622,8 +683,10 @@ class Qwen3TrueStreamingASRStream:
         tail_len = len(self._audio_buf) - self._processed_samples
         if tail_len > 0:
             new_audio = self._audio_buf[self._processed_samples:]
+            tail_s = tail_len / SAMPLE_RATE
             if self._should_skip_silent_tail_encode(new_audio):
                 self._silent_tail_skips += 1
+                self._total_audio_s += tail_s
                 self._processed_samples = len(self._audio_buf)
                 return
             ctx_audio, n_ctx = self._get_left_context(self._processed_samples)
@@ -632,6 +695,7 @@ class Qwen3TrueStreamingASRStream:
             self._total_enc_ms += (time.perf_counter() - t0) * 1000
             if enc_out is not None and enc_out.shape[0] > 0:
                 self._append_frames(enc_out, new_audio)
+            self._total_audio_s += tail_s
             self._processed_samples = len(self._audio_buf)
 
     def cancel_and_finalize(self) -> None:
@@ -644,7 +708,8 @@ class Qwen3TrueStreamingASRStream:
         * Any in-flight partial decode on another thread is aborted.
         * If VAD already pre-fired (``_episode_final``), this is a no-op.
         """
-        self._finalizing = True
+        with self._decode_state_lock:
+            self._finalizing = True
         self._join_final_decode_thread()
         # Only abort if a final decode / window commit is NOT in progress —
         # aborting it would truncate the transcript.
@@ -670,7 +735,8 @@ class Qwen3TrueStreamingASRStream:
 
     def finish(self, apply_itn_flag: bool = True) -> dict:
         """Finalize and return dict matching StreamSession.finish() schema."""
-        self._finalizing = True
+        with self._decode_state_lock:
+            self._finalizing = True
         self._join_final_decode_thread()
         self._safe_abort_decoder(allow_during_finalize=True)
         t0 = time.perf_counter()
@@ -693,7 +759,8 @@ class Qwen3TrueStreamingASRStream:
                 # No audio buffered → empty result.
                 if not self._accumulate_segments:
                     self._archive_text = ""
-            self._episode_final = True
+            with self._decode_state_lock:
+                self._episode_final = True
 
         finalize_ms = (time.perf_counter() - t0) * 1000
         text = self._archive_text
@@ -1297,7 +1364,8 @@ class Qwen3TrueStreamingASRStream:
             if self._window_committed_text:
                 # Everything decoded so far lives in the window commits.
                 self._commit_final_text("")
-            self._episode_final = True
+            with self._decode_state_lock:
+                self._episode_final = True
             return
         with self._decode_state_lock:
             self._final_decode_in_progress = True
@@ -1308,7 +1376,8 @@ class Qwen3TrueStreamingASRStream:
                 self._final_decode_in_progress = False
         self._commit_final_text(text)
         self._partial_text = ""
-        self._episode_final = True
+        with self._decode_state_lock:
+            self._episode_final = True
         logger.info("VAD endpoint: text=%r (silence=%.0fms speech=%.2fs)",
                     text[:60],
                     self._vad_silence_samples * 1000 / SAMPLE_RATE,
@@ -1320,7 +1389,8 @@ class Qwen3TrueStreamingASRStream:
         # Drop subsequent silence/residual audio. The endpoint frame has already
         # been accepted into the encoder buffer; additional VAD trailer audio
         # only delays dialogue turn handoff.
-        self._finalizing = True
+        with self._decode_state_lock:
+            self._finalizing = True
         if not self._vad_final_async:
             try:
                 self._do_final_decode()
